@@ -133,6 +133,57 @@ describe('parseExportText', () => {
     );
   });
 
+  it('classifies iOS system lines despite the chat-title pseudo-sender', () => {
+    // iOS exports prefix system lines with the chat title and mark the
+    // system text with U+200E.
+    const { events } = parseExportText(
+      '[10/07/2026, 5:22:31 PM] CSP - Administration: ‎You added Ali Raza\n',
+      OPTS,
+    );
+    expect(events[0].message_type).toBe('system');
+    expect(events[0].system_action).toBe('participant_add');
+    expect(events[0].sender_name).toBeNull();
+    expect(events[0].raw_text).toBe('You added Ali Raza');
+  });
+
+  it('does not mistake a real message that merely starts with U+200E-marked media text', () => {
+    const { events } = parseExportText(
+      '[10/07/2026, 5:23:00 PM] Nadeem CSP: ‎image omitted\n',
+      OPTS,
+    );
+    expect(events[0].system_action).toBe('media_omitted');
+    expect(events[0].raw_text).toContain('Nadeem CSP'); // sender preserved in the note
+  });
+
+  it('keeps Android system lines whole when the subject contains a colon', () => {
+    const { events } = parseExportText(
+      '10/07/2026, 17:28 - Ali Raza changed the subject from "M3" to "M3: urgent"\n',
+      OPTS,
+    );
+    expect(events[0].message_type).toBe('system');
+    expect(events[0].system_action).toBe('subject_change');
+    expect(events[0].raw_text).toBe('Ali Raza changed the subject from "M3" to "M3: urgent"');
+  });
+
+  it('parses Arabic-Indic digit timestamps without touching message content', () => {
+    const urduDigitsText = 'میٹر ریڈنگ ۴۵۲۱';
+    const { events } = parseExportText(
+      `۱۰/۰۷/۲۰۲۶, ۱۷:۲۲ - Ali: ${urduDigitsText}\n`,
+      OPTS,
+    );
+    expect(events[0].ts).toBe('2026-07-10T17:22:00+05:00');
+    expect(events[0].raw_text).toBe(urduDigitsText); // ۴۵۲۱ NOT transliterated
+  });
+
+  it('distinct same-minute messages never collide on event_id (sender/text boundary)', () => {
+    const txt =
+      '10/07/2026, 17:22 - Ahmed: Khan ok\n' +
+      '10/07/2026, 17:22 - Ahmed Khan: ok\n';
+    const { events } = parseExportText(txt, OPTS);
+    expect(events).toHaveLength(2);
+    expect(events[0].event_id).not.toBe(events[1].event_id);
+  });
+
   it('supports MDY date order when asked', () => {
     const { events } = parseExportText('07/10/2026, 17:22 - Ali: hi\n', {
       ...OPTS,

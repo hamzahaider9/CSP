@@ -8,24 +8,14 @@ import {
   quotedTextOf,
   systemEvent,
 } from '../src/normalize';
-import { MediaInfo } from '../src/types';
 
 const GROUP_JID = '120363012345678901@g.us';
 const PKT = 'Asia/Karachi';
-
-const fakeMedia: MediaInfo = {
-  filename: 'ab12.jpg',
-  mime: 'image/jpeg',
-  sha256: 'ab12',
-  size_bytes: 10,
-  local_path: '/data/media/2026/07/ab12.jpg',
-};
 
 function ctx(overrides: Partial<NormalizeContext> = {}): NormalizeContext {
   return {
     groups: { [GROUP_JID]: 'CSP - MACHINE #03' },
     timezone: PKT,
-    storeMedia: async () => fakeMedia,
     ...overrides,
   };
 }
@@ -144,28 +134,21 @@ describe('normalizeMessage', () => {
     expect(event!.quoted_text).toBe('بلور دھواں مار رہا ہے');
   });
 
-  it('duplicates image captions into raw_text and attaches media', async () => {
+  it('duplicates image captions into raw_text and requests a deferred media download', async () => {
     const msg = {
       key: { remoteJid: GROUP_JID, id: 'MSG3', participant: '923451234567@s.whatsapp.net' },
       messageTimestamp: fakeStamp(),
       message: { imageMessage: { caption: 'میٹر ریڈنگ', mimetype: 'image/jpeg' } },
     } as unknown as WAMessage;
-    const { event } = await normalizeMessage(msg, ctx());
+    const { event, mediaRequest } = await normalizeMessage(msg, ctx());
     expect(event!.message_type).toBe('image');
     expect(event!.caption).toBe('میٹر ریڈنگ');
     expect(event!.raw_text).toBe('میٹر ریڈنگ');
-    expect(event!.media).toEqual(fakeMedia);
-  });
-
-  it('ships the event with media:null when the download fails', async () => {
-    const msg = {
-      key: { remoteJid: GROUP_JID, id: 'MSG4', participant: '923451234567@s.whatsapp.net' },
-      messageTimestamp: fakeStamp(),
-      message: { imageMessage: { caption: 'cap', mimetype: 'image/jpeg' } },
-    } as unknown as WAMessage;
-    const { event } = await normalizeMessage(msg, ctx({ storeMedia: async () => null }));
+    // media is patched in AFTER the event is persisted (never lose an
+    // event to a slow download) — normalize only describes the download.
     expect(event!.media).toBeNull();
-    expect(event!.caption).toBe('cap');
+    expect(mediaRequest).toMatchObject({ mime: 'image/jpeg', originalName: null });
+    expect(mediaRequest!.eventDate.toISOString()).toBe('2026-07-10T12:22:00.000Z');
   });
 
   it('handles documents (incl. documentWithCaption wrapper)', async () => {
@@ -180,10 +163,21 @@ describe('normalizeMessage', () => {
         },
       },
     } as unknown as WAMessage;
-    const { event } = await normalizeMessage(msg, ctx());
+    const { event, mediaRequest } = await normalizeMessage(msg, ctx());
     expect(event!.message_type).toBe('document');
     expect(event!.raw_text).toBe('LESCO bill');
-    expect(event!.media).toEqual(fakeMedia);
+    expect(event!.media).toBeNull();
+    expect(mediaRequest).toMatchObject({ mime: 'application/pdf', originalName: 'bill.pdf' });
+  });
+
+  it('plain text messages carry no media request', async () => {
+    const msg = {
+      key: { remoteJid: GROUP_JID, id: 'MSGT', participant: '923451234567@s.whatsapp.net' },
+      messageTimestamp: fakeStamp(),
+      message: { conversation: 'hi' },
+    } as unknown as WAMessage;
+    const { mediaRequest } = await normalizeMessage(msg, ctx());
+    expect(mediaRequest).toBeUndefined();
   });
 
   it('unwraps ephemeral (disappearing) messages', async () => {

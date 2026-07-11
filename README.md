@@ -14,6 +14,17 @@ dashboard's job.
 > Not a reply, not a read receipt, not a presence update, not a status.
 > It is a silent listener. Nothing in this codebase calls any send API —
 > keep it that way in every future change.
+>
+> *Wire-level footnote for the curious:* the WhatsApp protocol requires any
+> linked device to acknowledge delivery of what it receives, and Baileys
+> emits those protocol acks internally (plus an "unavailable" presence on
+> connect, because the bridge sets `markOnlineOnConnect: false`). These are
+> invisible to group members — identical to what every phone's linked
+> device does — and cannot be disabled without breaking the session.
+> "Read-only" therefore means: nothing a human in the groups can ever see,
+> receive, or attribute to this account. The one optional send Baileys
+> offers during media downloads (a re-upload request for expired media) is
+> deliberately not wired up — see the note in `src/media.ts`.
 
 ## How it works
 
@@ -31,6 +42,13 @@ dashboard's job.
 - Media is downloaded and stored content-addressed under
   `{media_dir}/YYYY/MM/<sha256>.<ext>` (reposts dedupe). The event carries
   `local_path`; the dashboard reads it directly off the shared VPS disk.
+  The event is persisted to the outbox **before** the download starts and
+  held for up to 5 minutes while the file fetches; if the download fails
+  (or the bridge crashes mid-download), the event still ships — with
+  `media: null` — so a slow network can never lose a message. Media whose
+  CDN link has expired (very old messages arriving via offline replay)
+  also ships as `media: null`: requesting a re-upload would require the
+  bridge to *send*, which it never does.
 
 ## Setup runbook (human steps)
 
@@ -186,7 +204,9 @@ sudo systemctl enable --now csp-bridge
 journalctl -u csp-bridge -f    # watch for the pairing code on first run
 ```
 
-Node 20+. The VPS is reachable only over Tailscale; nothing is public.
+Node **20.19+ / 22.12+ / 23+** (older runtimes cannot `require()` the
+ESM-only Baileys package; the service checks at startup and exits with a
+clear message). The VPS is reachable only over Tailscale; nothing is public.
 Docker is optional — if you use it, bind-mount `session/`, `data/`,
 `backups/` and the media dir, or a container rebuild will cost you the
 pairing and the outbox.

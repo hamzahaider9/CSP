@@ -113,7 +113,10 @@ function wallToZonedISO(w, timeZone) {
 /* ------------------------------------------------------------------ */
 
 function deterministicEventId(...parts) {
-  const hash = crypto.createHash('sha256').update(parts.join(' ')).digest('hex');
+  // NUL separator, same scheme as src/normalize.ts. Free-text parts (sender
+  // names, message text) contain spaces, so a space join would let two
+  // different messages collide: ("Ahmed", "Khan ok") vs ("Ahmed Khan", "ok").
+  const hash = crypto.createHash('sha256').update(parts.join('\0')).digest('hex');
   const h = hash.slice(0, 32).split('');
   h[12] = '4';
   h[16] = ((parseInt(h[16], 16) & 0x3) | 0x8).toString(16);
@@ -146,12 +149,30 @@ const MEDIA_PLACEHOLDER_RE =
 
 const STRIP_MARKS_RE = /^[‎‏﻿]+|[‎‏]+$/g;
 
+// Recognizes WhatsApp's own system phrasings. Used both to classify system
+// lines and to catch two format traps: (a) Android system lines whose text
+// contains ": " (e.g. a quoted subject 'changed the subject to "M3: urgent"')
+// which would otherwise be split as sender+message, and (b) iOS exports,
+// which prefix system lines with the chat title as a pseudo-sender.
+const SYSTEM_PHRASE_RE =
+  /\badded\b|\bremoved\b|\bleft\b|you were added|joined using this group's invite link|changed the subject|changed the group name|changed this group's icon|created group|created this group|end-to-end encrypted|\bnow an admin\b|changed their phone number|turned (on|off) disappearing messages|changed the message timer/i;
+
 function classifySystemLine(text) {
   const t = text.toLowerCase();
   if (/\badded\b|you were added|joined using this group's invite link/.test(t)) return 'participant_add';
   if (/\bremoved\b|\bleft\b/.test(t)) return 'participant_remove';
   if (/changed the subject|changed the group name/.test(t)) return 'subject_change';
   return 'notice';
+}
+
+// Some phone locales (Urdu/Arabic) write export timestamps with
+// Arabic-Indic (٠-٩) or Extended Arabic-Indic (۰-۹) digits. Normalize the
+// TIMESTAMP matching only — message content is never touched.
+function normalizeDigits(line) {
+  return line.replace(/[٠-٩۰-۹]/g, (d) => {
+    const c = d.charCodeAt(0);
+    return String(c >= 0x06f0 ? c - 0x06f0 : c - 0x0660);
+  });
 }
 
 function senderToNumber(sender) {
@@ -180,7 +201,13 @@ function parseExportText(text, opts) {
 
   for (const rawLine of lines) {
     const line = rawLine.replace(STRIP_MARKS_RE, '');
-    const m = LINE_RE.exec(line);
+    // Match against a digit-normalized copy (Urdu/Arabic-locale exports use
+    // Arabic-Indic digits in timestamps) but slice all CONTENT from the
+    // original line — the replacement is 1 char : 1 char, so offsets align
+    // and message text (which may legitimately contain such digits) is
+    // never altered.
+    const norm = normalizeDigits(line);
+    const m = LINE_RE.exec(norm);
     if (!m) {
       // Continuation of a multi-line message (or leading junk before the
       // first timestamped line).
@@ -194,7 +221,8 @@ function parseExportText(text, opts) {
 
     if (current) items.push(current);
 
-    const [, , a, b, yearRaw, hourRaw, minuteRaw, secondRaw, meridiem, restRaw] = m;
+    const [, , a, b, yearRaw, hourRaw, minuteRaw, secondRaw, meridiem] = m;
+    const restRaw = line.slice(line.length - m[9].length);
     let day, month;
     if (dateFormat === 'MDY') {
       month = +a;
@@ -215,12 +243,25 @@ function parseExportText(text, opts) {
     const rest = restRaw.replace(STRIP_MARKS_RE, '');
     const colonIdx = rest.indexOf(': ');
     if (colonIdx > 0) {
-      current = {
-        kind: 'message',
-        wall,
-        sender: rest.slice(0, colonIdx).replace(STRIP_MARKS_RE, ''),
-        text: rest.slice(colonIdx + 2).replace(STRIP_MARKS_RE, ''),
-      };
+      const senderCandidate = rest.slice(0, colonIdx).replace(STRIP_MARKS_RE, '');
+      const textRaw = rest.slice(colonIdx + 2);
+      const textHasSystemMark = /^[‎‏]/.test(textRaw);
+      const text = textRaw.replace(STRIP_MARKS_RE, '');
+      if (SYSTEM_PHRASE_RE.test(senderCandidate)) {
+        // Android system line whose text happens to contain ": " (e.g.
+        // 'changed the subject to "M3: urgent"') — no sender at all.
+        current = { kind: 'system', wall, sender: null, text: rest };
+      } else if (
+        textHasSystemMark &&
+        !MEDIA_PLACEHOLDER_RE.test(text.trim()) &&
+        SYSTEM_PHRASE_RE.test(text)
+      ) {
+        // iOS export: system lines carry the chat title as a pseudo-sender
+        // and the system text itself starts with U+200E.
+        current = { kind: 'system', wall, sender: null, text };
+      } else {
+        current = { kind: 'message', wall, sender: senderCandidate, text };
+      }
     } else {
       current = { kind: 'system', wall, sender: null, text: rest };
     }
@@ -329,8 +370,8 @@ function main() {
   let config = {};
   if (fs.existsSync(configPath)) {
     config = loadYamlConfig(configPath) ?? {};
-  } else if (!args.jid || !args.db) {
-    console.error(`Config not found at ${configPath}; pass --config, or --jid AND --db.`);
+  } else if (!args.jid || (!args.db && !args['dry-run'])) {
+    console.error(`Config not found at ${configPath}; pass --config, or --jid (plus --db unless --dry-run).`);
     process.exit(2);
   }
 
@@ -430,7 +471,13 @@ function main() {
   );
 }
 
-module.exports = { parseExportText, deterministicEventId, wallToZonedISO, classifySystemLine };
+module.exports = {
+  parseExportText,
+  deterministicEventId,
+  wallToZonedISO,
+  classifySystemLine,
+  normalizeDigits,
+};
 
 if (require.main === module) {
   main();

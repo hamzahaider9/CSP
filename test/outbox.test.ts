@@ -138,6 +138,49 @@ describe('Outbox', () => {
     expect(outbox.pendingCount()).toBe(1);
   });
 
+  it('holds media events until released, then delivers the patched JSON', async () => {
+    fetchMock.mockResolvedValue({ ok: true, text: async () => '' });
+    const held = evt('img-1');
+    expect(outbox.enqueueHeld(held, 60_000)).toBe(true);
+    await outbox.deliverPending();
+    expect(outbox.pendingCount()).toBe(1); // held — not delivered yet
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const patched = { ...held, media: { filename: 'a.jpg', mime: 'image/jpeg', sha256: 'a', size_bytes: 1, local_path: '/m/a.jpg' } };
+    expect(outbox.attachMedia('img-1', patched)).toBe(true);
+    await outbox.deliverPending();
+    expect(outbox.pendingCount()).toBe(0);
+    const sent = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(sent.media.sha256).toBe('a');
+  });
+
+  it('release ships a held event unchanged (download failed -> media null)', async () => {
+    fetchMock.mockResolvedValue({ ok: true, text: async () => '' });
+    outbox.enqueueHeld(evt('img-2'), 60_000);
+    outbox.release('img-2');
+    await outbox.deliverPending();
+    expect(outbox.pendingCount()).toBe(0);
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body).media).toBeNull();
+  });
+
+  it('an expired hold delivers on its own — a crash mid-download cannot lose the event', async () => {
+    fetchMock.mockResolvedValue({ ok: true, text: async () => '' });
+    outbox.enqueueHeld(evt('img-3'), 60_000);
+    // Simulate the crash + hold expiry: nobody calls attachMedia/release.
+    const raw = new Database(dbPath);
+    raw.prepare('UPDATE outbox SET next_attempt_at = 0').run();
+    raw.close();
+    await outbox.deliverPending();
+    expect(outbox.pendingCount()).toBe(0);
+  });
+
+  it('attachMedia refuses to touch an already-delivered row', async () => {
+    fetchMock.mockResolvedValue({ ok: true, text: async () => '' });
+    outbox.enqueue(evt('done-1'));
+    await outbox.deliverPending();
+    expect(outbox.attachMedia('done-1', evt('done-1'))).toBe(false);
+  });
+
   it('reports stats for /health', async () => {
     fetchMock.mockResolvedValue({ ok: true, text: async () => '' });
     outbox.enqueue(evt('a'));

@@ -4,7 +4,7 @@ import Fastify, { FastifyInstance } from 'fastify';
 import type { Logger } from 'pino';
 import { Outbox } from './outbox';
 import { systemEvent } from './normalize';
-import { zonedHour } from './time';
+import { zonedDateStamp, zonedHour, zonedWallToDate } from './time';
 import crypto from 'crypto';
 
 /**
@@ -173,7 +173,21 @@ export class HealthMonitor {
     const hour = zonedHour(now, timezone);
     if (hour < SILENCE_WINDOW_START_HOUR || hour >= SILENCE_WINDOW_END_HOUR) return;
 
-    const reference = this.lastMessageAt ?? this.startedAt;
+    // Only count silence accumulated INSIDE today's waking window: the
+    // groups are legitimately quiet overnight, so measuring from last
+    // night's final message would false-fire CRITICAL at ~06:01 every
+    // morning. Clamp the reference to today's 06:00.
+    const [y, m, d] = zonedDateStamp(now, timezone).split('-').map(Number);
+    const windowStart = zonedWallToDate(
+      { year: y, month: m, day: d, hour: SILENCE_WINDOW_START_HOUR, minute: 0, second: 0 },
+      timezone,
+    );
+    const reference = new Date(
+      Math.max(
+        (this.lastMessageAt ?? this.startedAt).getTime(),
+        windowStart.getTime(),
+      ),
+    );
     const quietMinutes = Math.floor((now.getTime() - reference.getTime()) / 60_000);
     if (quietMinutes < maxQuietMinutes) return;
 

@@ -10,6 +10,5 @@ logs/
 *.db-wal
 *.db-shm
 
-# local secret overrides
+# local secret overrides (see README: env vars DASHBOARD_URL/SHARED_SECRET)
 .env
-config.local.yaml

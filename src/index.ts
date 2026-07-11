@@ -1,3 +1,4 @@
+import './preflight'; // must stay the first import — fails fast on unsupported Node
 import fs from 'fs';
 import path from 'path';
 import pino from 'pino';
@@ -7,6 +8,8 @@ import makeWASocket, {
   DisconnectReason,
   fetchLatestBaileysVersion,
   useMultiFileAuthState,
+  WAMessage,
+  WAMessageStubType,
   WASocket,
 } from '@whiskeysockets/baileys';
 import { Boom } from '@hapi/boom';
@@ -15,23 +18,44 @@ import { Outbox } from './outbox';
 import { HealthMonitor } from './health';
 import { SessionBackup } from './backup';
 import { storeMedia } from './media';
-import { normalizeMessage, systemEvent, jidToE164 } from './normalize';
-import { BRIDGE_VERSION } from './types';
+import {
+  jidToE164,
+  messageTimestampToDate,
+  normalizeMessage,
+  systemEvent,
+} from './normalize';
+import { BridgeEvent, BRIDGE_VERSION, SystemAction } from './types';
 
 /**
  * CSP WhatsApp Bridge — a READ-ONLY listener.
  *
- * THE PRIME DIRECTIVE: this service NEVER sends a WhatsApp message. Not a
- * reply, not a receipt, not a presence update, not a status. It listens,
- * normalizes, and forwards to the dashboard. Nothing in this codebase calls
- * sock.sendMessage / sendReceipt / readMessages / sendPresenceUpdate — keep
- * it that way. The factory's reporting culture lives in these groups; the
- * bridge must stay invisible to it.
+ * THE PRIME DIRECTIVE: no code in this service ever initiates a WhatsApp
+ * send — no messages, no read receipts, no presence updates, no statuses,
+ * no reactions. Nothing here calls sock.sendMessage / readMessages /
+ * sendPresenceUpdate / chatModify, and media downloads deliberately omit
+ * the re-upload request hook (see src/media.ts). Keep it that way.
+ *
+ * Wire-level honesty: the WhatsApp protocol itself requires a linked device
+ * to acknowledge delivery of what it receives, and Baileys emits those
+ * protocol acks (and an "unavailable" presence on connect, since we set
+ * markOnlineOnConnect: false) internally. These are invisible to group
+ * members — identical to any phone's linked device — and cannot be disabled
+ * without breaking the session. "Read-only" means: nothing a human in the
+ * groups can ever see or receive from this account.
  */
 
 // Reconnect backoff per the spec: 5s -> 10s -> 30s -> 60s, cap 5 min.
-const BACKOFF_STEPS_MS = [5_000, 10_000, 30_000, 60_000];
-const BACKOFF_CAP_MS = 300_000;
+const BACKOFF_STEPS_MS = [5_000, 10_000, 30_000, 60_000, 120_000, 300_000];
+
+// How long a media event may wait in the outbox for its download before it
+// ships with media: null anyway (also the crash-recovery bound: if we die
+// mid-download, the row becomes due after this and is delivered without
+// media — the event itself can no longer be lost once enqueued).
+const MEDIA_HOLD_MS = 5 * 60_000;
+
+function backoffFor(attempt: number): number {
+  return BACKOFF_STEPS_MS[Math.min(attempt, BACKOFF_STEPS_MS.length - 1)];
+}
 
 async function main(): Promise<void> {
   const config = loadConfig();
@@ -94,25 +118,133 @@ async function main(): Promise<void> {
   );
   backup.start();
 
+  const mediaLogger = logger.child({ module: 'media' });
   let sock: WASocket | null = null;
   let reconnectAttempt = 0;
   let stopping = false;
   let pairingRequested = false;
+  let warnedPossiblyCorruptSession = false;
   const warnedUnknownGroups = new Set<string>();
+
+  /** All (re)connects go through here so a rejected connect() can never
+   *  silently kill the reconnect chain (it re-schedules itself). */
+  function safeConnect(): void {
+    if (stopping) return;
+    connect().catch((err) => {
+      const wait = backoffFor(reconnectAttempt);
+      reconnectAttempt++;
+      logger.error(
+        { err: err instanceof Error ? err.stack : String(err), retry_in_ms: wait },
+        'connect() failed; retrying',
+      );
+      setTimeout(safeConnect, wait);
+    });
+  }
+
+  /** Persist an event, treating a storage failure as the emergency it is:
+   *  WhatsApp has already acked the message, so if SQLite cannot take it the
+   *  full event JSON goes into a FATAL log line as the recovery copy. */
+  function persist(event: BridgeEvent, hold = false): boolean {
+    try {
+      return hold ? outbox.enqueueHeld(event, MEDIA_HOLD_MS) : outbox.enqueue(event);
+    } catch (err) {
+      logger.fatal(
+        { err: err instanceof Error ? err.message : String(err), event },
+        'FAILED TO PERSIST EVENT — full event embedded in this log line for manual recovery',
+      );
+      return false;
+    }
+  }
+
+  /** Group system events arrive as stub messages (no .message body). Using
+   *  the stub's own message id keeps event ids deterministic, so a stub
+   *  redelivered after a reconnect dedupes instead of duplicating — and
+   *  unlike Baileys' groups.update event, stubs only exist when something
+   *  actually happened (groupFetchAllParticipating re-emits groups.update
+   *  with a subject on every connect, which must NOT become an event). */
+  function stubToSystemEvent(msg: WAMessage, groupName: string, remoteJid: string): BridgeEvent | null {
+    const stub = msg.messageStubType;
+    if (!stub) return null;
+    const params = msg.messageStubParameters ?? [];
+    const actorJid = msg.key?.participant ?? null;
+    const actorNumber = jidToE164(actorJid);
+    const actor = actorNumber ?? msg.pushName ?? 'someone';
+    const who = params.map((p) => jidToE164(p) ?? p).join(', ');
+
+    let action: SystemAction;
+    let text: string;
+    switch (stub) {
+      case WAMessageStubType.GROUP_CHANGE_SUBJECT:
+        action = 'subject_change';
+        text = `${actor} changed the subject to "${params[0] ?? ''}" (canonical name stays "${groupName}")`;
+        break;
+      case WAMessageStubType.GROUP_PARTICIPANT_ADD:
+      case WAMessageStubType.GROUP_PARTICIPANT_INVITE:
+      case WAMessageStubType.GROUP_PARTICIPANT_ADD_REQUEST_JOIN:
+        action = 'participant_add';
+        text = `${actor} added ${who}`;
+        break;
+      case WAMessageStubType.GROUP_PARTICIPANT_REMOVE:
+        action = 'participant_remove';
+        text = `${actor} removed ${who}`;
+        break;
+      case WAMessageStubType.GROUP_PARTICIPANT_LEAVE:
+        action = 'participant_remove';
+        text = `${who || actor} left`;
+        break;
+      default:
+        return null; // icon changes, settings changes, etc. — not audit-relevant
+    }
+
+    return systemEvent({
+      groupJid: remoteJid,
+      groupName,
+      action,
+      text,
+      timezone: config.timezone,
+      date: messageTimestampToDate(msg),
+      idParts: [msg.key?.id ?? '', stub],
+      actorName: msg.pushName ?? null,
+      actorNumber,
+    });
+  }
 
   async function connect(): Promise<void> {
     if (stopping) return;
 
+    const credsPath = path.join(config.session_dir, 'creds.json');
+    const credsExisted = fs.existsSync(credsPath);
     const { state, saveCreds } = await useMultiFileAuthState(config.session_dir);
-    const { version } = await fetchLatestBaileysVersion().catch(() => ({
-      version: undefined as unknown as [number, number, number],
-    }));
+    if (credsExisted && !state.creds.registered && !warnedPossiblyCorruptSession) {
+      warnedPossiblyCorruptSession = true;
+      logger.fatal(
+        { sessionDir: config.session_dir },
+        'creds.json exists but the session is unregistered. If this bridge was ' +
+          'previously paired, the session file may be corrupt — STOP and restore ' +
+          `the newest archive from ${config.backups_dir} instead of re-pairing. ` +
+          'If this is the first pairing, ignore this message.',
+      );
+    }
+
+    // Best effort: ask WhatsApp which web version to present. On failure use
+    // Baileys' baked-in default — never pass an undefined version, which
+    // would override that default and break the handshake.
+    let waVersion: [number, number, number] | undefined;
+    try {
+      const fetched = await fetchLatestBaileysVersion();
+      waVersion = fetched.version as [number, number, number];
+    } catch (err) {
+      logger.warn(
+        { err: err instanceof Error ? err.message : String(err) },
+        'could not fetch latest WA web version; using library default',
+      );
+    }
 
     const waLogger = logger.child({ module: 'baileys' });
     waLogger.level = process.env.BAILEYS_LOG_LEVEL ?? 'warn';
 
     const s = makeWASocket({
-      version,
+      ...(waVersion ? { version: waVersion } : {}),
       auth: state,
       logger: waLogger,
       // Read-only posture: never announce presence, never sync full history.
@@ -170,6 +302,10 @@ async function main(): Promise<void> {
 
         if (stopping) return;
 
+        // If pairing never completed on this socket, the pairing code /
+        // QR died with it — let the next socket issue a fresh one.
+        if (!state.creds.registered) pairingRequested = false;
+
         if (statusCode === DisconnectReason.loggedOut) {
           // Do NOT loop on a dead session. Alert loudly and wait for a human
           // to re-pair (delete ./session, restart, enter new pairing code).
@@ -177,7 +313,7 @@ async function main(): Promise<void> {
             { statusCode },
             'CRITICAL: WhatsApp logged this device out. The bridge is DOWN. ' +
               `To recover: stop the service, move ${config.session_dir} aside, ` +
-              'restart, and pair again (Section 2 of the README). ' +
+              'restart, and pair again (README: "Re-pairing after a logout"). ' +
               'Health endpoint stays up; outbox is preserved.',
           );
           return;
@@ -186,20 +322,17 @@ async function main(): Promise<void> {
         if (statusCode === DisconnectReason.restartRequired) {
           // Normal after pairing: WhatsApp asks for a fresh socket.
           logger.info('restart required (normal after pairing) — reconnecting now');
-          void connect();
+          safeConnect();
           return;
         }
 
-        const delay =
-          BACKOFF_STEPS_MS[Math.min(reconnectAttempt, BACKOFF_STEPS_MS.length - 1)] ??
-          BACKOFF_CAP_MS;
-        const wait = Math.min(delay * (reconnectAttempt >= BACKOFF_STEPS_MS.length ? 2 : 1), BACKOFF_CAP_MS);
+        const wait = backoffFor(reconnectAttempt);
         reconnectAttempt++;
         logger.warn(
           { statusCode, err: boom?.message, attempt: reconnectAttempt, retry_in_ms: wait },
           'connection closed; reconnecting with backoff',
         );
-        setTimeout(() => void connect(), wait);
+        setTimeout(safeConnect, wait);
       }
     });
 
@@ -213,25 +346,35 @@ async function main(): Promise<void> {
       for (const msg of messages) {
         try {
           const remoteJid = msg.key?.remoteJid ?? '';
-          if (remoteJid.endsWith('@g.us') && !config.groups[remoteJid] && !warnedUnknownGroups.has(remoteJid)) {
+          const groupName = config.groups[remoteJid];
+          if (remoteJid.endsWith('@g.us') && !groupName && !warnedUnknownGroups.has(remoteJid)) {
             warnedUnknownGroups.add(remoteJid);
             logger.warn(
               { jid: remoteJid },
               'message from a group not in config.yaml — add a mapping if it should be captured',
             );
           }
-          if (!msg.message) continue; // stubs/protocol-only — system events come via dedicated handlers
+          if (!groupName) continue;
 
-          const result = await normalizeMessage(msg, {
+          // Group system events (participant churn, renames) arrive as stub
+          // messages with no .message body.
+          if (msg.messageStubType) {
+            const sysEvent = stubToSystemEvent(msg, groupName, remoteJid);
+            if (sysEvent) {
+              health.noteMessage(new Date());
+              persist(sysEvent);
+              logger.info(
+                { event_id: sysEvent.event_id, group: groupName, action: sysEvent.system_action },
+                'captured system event',
+              );
+            }
+            continue;
+          }
+          if (!msg.message) continue;
+
+          const result = normalizeMessage(msg, {
             groups: config.groups,
             timezone: config.timezone,
-            storeMedia: (m, mime, name, date) =>
-              storeMedia(m, mime, name, date, {
-                mediaDir: config.media_dir,
-                timezone: config.timezone,
-                logger: logger.child({ module: 'media' }),
-                sock: s,
-              }),
           });
 
           if (!result.event) {
@@ -242,74 +385,48 @@ async function main(): Promise<void> {
           }
 
           health.noteMessage(new Date());
-          const fresh = outbox.enqueue(result.event);
-          logger.info(
-            {
-              event_id: result.event.event_id,
-              group: result.event.source_group,
-              type: result.event.message_type,
-              fresh,
-            },
-            'captured event',
-          );
+          const event = result.event;
+
+          if (result.mediaRequest) {
+            // Persist FIRST (held), download AFTER: a crash or slow network
+            // during the download can no longer lose the event — the hold
+            // expires and the event ships with media: null.
+            const fresh = persist(event, true);
+            if (fresh) {
+              const { mime, originalName, eventDate } = result.mediaRequest;
+              void storeMedia(msg, mime, originalName, eventDate, {
+                mediaDir: config.media_dir,
+                timezone: config.timezone,
+                logger: mediaLogger,
+              })
+                .then((media) => {
+                  if (media) outbox.attachMedia(event.event_id, { ...event, media });
+                  else outbox.release(event.event_id);
+                })
+                .catch((err) => {
+                  mediaLogger.error(
+                    { err: err instanceof Error ? err.message : String(err), event_id: event.event_id },
+                    'media task failed; releasing event without media',
+                  );
+                  outbox.release(event.event_id);
+                });
+            }
+            logger.info(
+              { event_id: event.event_id, group: groupName, type: event.message_type, fresh },
+              'captured event (media downloading)',
+            );
+          } else {
+            const fresh = persist(event);
+            logger.info(
+              { event_id: event.event_id, group: groupName, type: event.message_type, fresh },
+              'captured event',
+            );
+          }
         } catch (err) {
           logger.error(
             { err: err instanceof Error ? err.stack : String(err), msg_id: msg.key?.id },
             'failed to process message (skipped, not fatal)',
           );
-        }
-      }
-    });
-
-    // Participant churn — the factory adds/removes people constantly and the
-    // dashboard shows this in its audit log.
-    s.ev.on('group-participants.update', ({ id, participants, action, author }) => {
-      try {
-        const groupName = config.groups[id];
-        if (!groupName) return;
-        if (action !== 'add' && action !== 'remove') return; // promote/demote: not audit-relevant
-
-        const who = participants.map((p) => jidToE164(p) ?? p).join(', ');
-        const actor = jidToE164(author) ?? author ?? 'someone';
-        const verb = action === 'add' ? 'added' : 'removed';
-        const event = systemEvent({
-          groupJid: id,
-          groupName,
-          action: action === 'add' ? 'participant_add' : 'participant_remove',
-          text: `${actor} ${verb} ${who}`,
-          timezone: config.timezone,
-          idParts: [action, ...participants, Math.floor(Date.now() / 1000)],
-          actorNumber: jidToE164(author),
-        });
-        health.noteMessage(new Date());
-        outbox.enqueue(event);
-        logger.info({ group: groupName, action, who }, 'captured participant change');
-      } catch (err) {
-        logger.error({ err: err instanceof Error ? err.stack : String(err) }, 'failed to process participant update');
-      }
-    });
-
-    // Subject changes — people rename groups all the time; routing is by JID
-    // so a rename never breaks anything, but the dashboard wants to know.
-    s.ev.on('groups.update', (updates) => {
-      for (const update of updates) {
-        try {
-          if (!update.id || update.subject == null) continue;
-          const groupName = config.groups[update.id];
-          if (!groupName) continue;
-          const event = systemEvent({
-            groupJid: update.id,
-            groupName,
-            action: 'subject_change',
-            text: `Group subject changed to "${update.subject}" (canonical name stays "${groupName}")`,
-            timezone: config.timezone,
-            idParts: [update.subject, Math.floor(Date.now() / 1000)],
-          });
-          health.noteMessage(new Date());
-          outbox.enqueue(event);
-          logger.info({ group: groupName, new_subject: update.subject }, 'captured subject change');
-        } catch (err) {
-          logger.error({ err: err instanceof Error ? err.stack : String(err) }, 'failed to process group update');
         }
       }
     });
@@ -371,7 +488,7 @@ async function main(): Promise<void> {
     process.exit(1);
   });
 
-  await connect();
+  safeConnect();
 }
 
 main().catch((err) => {

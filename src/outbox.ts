@@ -47,7 +47,9 @@ export class Outbox {
     this.db = new Database(dbPath);
     // WAL so the backfill CLI can insert while the bridge is running.
     this.db.pragma('journal_mode = WAL');
-    this.db.pragma('synchronous = NORMAL');
+    // FULL: an event WhatsApp has already acked must survive a power cut.
+    // The write rate here (factory chat volume) makes the fsync cost noise.
+    this.db.pragma('synchronous = FULL');
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS outbox (
         event_id        TEXT PRIMARY KEY,
@@ -71,19 +73,62 @@ export class Outbox {
    * makes reconnect replays harmless. Returns true if the row was new.
    */
   enqueue(event: BridgeEvent): boolean {
-    const res = this.db
-      .prepare(
-        `INSERT OR IGNORE INTO outbox (event_id, json, created_at)
-         VALUES (?, ?, ?)`,
-      )
-      .run(event.event_id, JSON.stringify(event), new Date().toISOString());
-    const inserted = res.changes > 0;
+    const inserted = this.insert(event, 0);
     if (inserted) {
       // Kick delivery immediately so the happy path is near-realtime
       // (contract: mapped-group message reaches /api/ingest within 5s).
       setImmediate(() => void this.deliverPending());
     }
     return inserted;
+  }
+
+  /**
+   * Persists an event but holds delivery for up to `holdMs`, giving the
+   * caller time to patch media into the row (attachMedia). The hold is just
+   * a future next_attempt_at, so if the process crashes mid-download the row
+   * simply becomes due and ships with media: null — the event itself can no
+   * longer be lost once this returns.
+   */
+  enqueueHeld(event: BridgeEvent, holdMs: number): boolean {
+    return this.insert(event, Date.now() + holdMs);
+  }
+
+  /**
+   * Replaces a held row's JSON (media patched in) and releases it for
+   * immediate delivery. No-op if the row was already delivered (a hold that
+   * expired early) — the dashboard's event_id dedupe would reject a re-send
+   * anyway, so we never re-send.
+   */
+  attachMedia(eventId: string, event: BridgeEvent): boolean {
+    const res = this.db
+      .prepare(
+        `UPDATE outbox SET json = ?, next_attempt_at = 0
+         WHERE event_id = ? AND delivered_at IS NULL`,
+      )
+      .run(JSON.stringify(event), eventId);
+    setImmediate(() => void this.deliverPending());
+    return res.changes > 0;
+  }
+
+  /** Releases a held row unchanged (media download failed -> media: null). */
+  release(eventId: string): void {
+    this.db
+      .prepare(
+        `UPDATE outbox SET next_attempt_at = 0
+         WHERE event_id = ? AND delivered_at IS NULL`,
+      )
+      .run(eventId);
+    setImmediate(() => void this.deliverPending());
+  }
+
+  private insert(event: BridgeEvent, nextAttemptAt: number): boolean {
+    const res = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO outbox (event_id, json, created_at, next_attempt_at)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(event.event_id, JSON.stringify(event), new Date().toISOString(), nextAttemptAt);
+    return res.changes > 0;
   }
 
   start(): void {

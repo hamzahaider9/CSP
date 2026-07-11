@@ -46,10 +46,13 @@ export class SessionBackup {
 
   private async maybeBackup(now: Date = new Date()): Promise<void> {
     const day = zonedDateStamp(now, this.timezone);
-    if (zonedHour(now, this.timezone) !== BACKUP_HOUR) return;
+    // ">=" rather than "===": a bridge that was down (or a backup that
+    // failed) at 03:00 still gets its daily backup at the next hourly
+    // check. lastBackupDay is only recorded on SUCCESS so failures retry.
+    if (zonedHour(now, this.timezone) < BACKUP_HOUR) return;
     if (this.lastBackupDay === day) return;
-    this.lastBackupDay = day;
-    await this.runBackup(day);
+    const target = await this.runBackup(day);
+    if (target) this.lastBackupDay = day;
   }
 
   /** Exposed for tests and for a manual `kill -USR2`-style trigger later. */
