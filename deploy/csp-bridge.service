@@ -1,0 +1,40 @@
+# systemd unit for the CSP WhatsApp bridge.
+#
+# Install:
+#   sudo cp deploy/csp-bridge.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now csp-bridge
+#
+# First pairing: run `journalctl -u csp-bridge -f` to see the pairing code.
+
+[Unit]
+Description=CSP WhatsApp bridge (read-only group listener)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Adjust to the deploy location and user:
+WorkingDirectory=/opt/csp-bridge
+ExecStart=/usr/bin/node dist/index.js
+User=csp
+Group=csp
+
+# Secrets can live here instead of config.yaml:
+# Environment=SHARED_SECRET=...
+# Environment=DASHBOARD_URL=http://localhost:8000
+EnvironmentFile=-/opt/csp-bridge/.env
+
+Restart=always
+RestartSec=5
+# The bridge handles its own WhatsApp reconnect backoff; systemd only
+# restarts on crashes.
+
+# Hardening (paths the service actually writes to stay writable)
+NoNewPrivileges=true
+ProtectSystem=full
+ReadWritePaths=/opt/csp-bridge /data/media
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

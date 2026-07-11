@@ -1,0 +1,15 @@
+node_modules/
+dist/
+
+# runtime state — never commit any of this
+session/
+backups/
+data/
+logs/
+*.db
+*.db-wal
+*.db-shm
+
+# local secret overrides
+.env
+config.local.yaml
