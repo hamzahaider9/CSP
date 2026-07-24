@@ -91,8 +91,12 @@ function mapEvent(e) {
     text,
     media: e.media || null,
     system_action: e.system_action || null,
+    enrichment: e.enrichment || null,
   };
 }
+
+// Below this LLM confidence, a parse is surfaced for human review in Alerts.
+const REVIEW_THRESHOLD = 0.55;
 
 /* ---------------- manual-entry seed (not from the bridge) ---------------- */
 /* Accounting, reports and dispatch come from sheets / the floor office, not
@@ -230,9 +234,34 @@ export default function App() {
     return () => clearInterval(t);
   }, []);
 
-  /* ---- (re)parse whenever events or the dictionary change ---- */
+  /* ---- resolve each event's parse: LLM enrichment is authoritative once
+         done; until then (or if the parser is disabled) fall back to the
+         built-in phrase parser so the floor still shows something. ---- */
   const events = useMemo(
-    () => rawEvents.map((e) => ({ ...e, parsed: parseMessage(e.group, e.text, dict) })),
+    () =>
+      rawEvents.map((e) => {
+        const enr = e.enrichment;
+        if (enr && enr.status === "done") {
+          return {
+            ...e,
+            parsed: enr.parsed || null,
+            parseSource: "ai",
+            confidence: enr.confidence,
+            summary: enr.summary,
+            extracted: enr.extracted || null,
+            parseStatus: enr.status,
+          };
+        }
+        return {
+          ...e,
+          parsed: parseMessage(e.group, e.text, dict),
+          parseSource: "dict",
+          confidence: null,
+          summary: null,
+          extracted: null,
+          parseStatus: enr?.status || "pending",
+        };
+      }),
     [rawEvents, dict]
   );
 
@@ -286,7 +315,17 @@ export default function App() {
     });
     if (derived.power.state === "OFF" && mins(derived.power.since, NOW) > 15)
       a.push({ tone: "red", text: `Grid power OFF for ${dur(mins(derived.power.since, NOW))}`, ts: derived.power.since });
-    events.filter((e) => !e.parsed && e.text).forEach((e) => a.push({ tone: "zinc", text: `Unparsed message in ${e.group}: “${e.text.slice(0, 60)}”`, ts: e.ts, review: true }));
+    // Review queue: parser errors, and low-confidence LLM parses. When the LLM
+    // parser is off, fall back to flagging anything the phrase parser missed.
+    const enrichOn = health?.enrichment?.enabled;
+    events.forEach((e) => {
+      if (e.parseStatus === "error")
+        a.push({ tone: "amber", text: `Parser error in ${e.group}: “${(e.text || "[image]").slice(0, 50)}”`, ts: e.ts, review: true });
+      else if (e.parseSource === "ai" && e.confidence != null && e.confidence < REVIEW_THRESHOLD)
+        a.push({ tone: "zinc", text: `Low-confidence parse (${Math.round(e.confidence * 100)}%) in ${e.group}: ${e.summary || e.text.slice(0, 50)}`, ts: e.ts, review: true });
+      else if (!enrichOn && !e.parsed && e.text)
+        a.push({ tone: "zinc", text: `Unparsed message in ${e.group}: “${e.text.slice(0, 60)}”`, ts: e.ts, review: true });
+    });
     return a;
   }, [derived, events, filterThresh, health]);
 
@@ -718,9 +757,9 @@ function Ingest({ dict, events, health }) {
   const last = sims[0];
   return (
     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-      <Panel title="Parse tester (local only)">
+      <Panel title="Fallback parser tester">
         <p className="text-xs text-zinc-500 mb-3">
-          Real messages enter through the bridge → <span className="font-mono">POST /api/ingest</span>. This tester runs text through the same router client-side so you can check a phrase without touching live data. Try: <Ur>مشین نمبر03 بند</Ur>, “Light of ha”, <Ur>رات والی شفٹ میں15 بندے</Ur>.
+          Live messages are parsed by the <b className="text-zinc-300">server-side LLM</b> (see the log →). This tester runs the built-in <b>phrase-dictionary fallback</b> client-side — the parser used only when the LLM is unavailable. Try: <Ur>مشین نمبر03 بند</Ur>, “Light of ha”, <Ur>رات والی شفٹ میں15 بندے</Ur>.
         </p>
         <label className="text-xs text-zinc-500">Source group
           <select className={inp} value={group} onChange={(e) => setGroup(e.target.value)}>{GROUPS.map((g) => <option key={g.name}>{g.name}</option>)}</select>
@@ -738,15 +777,55 @@ function Ingest({ dict, events, health }) {
           </div>
         )}
       </Panel>
-      <Panel title="Live event log" right={<Tag>{String(events.length)} events{health ? ` · bridge ${health.connected ? "live" : "offline"}` : ""}</Tag>}>
+      <Panel title="Live event log" right={
+        <Tag tone={health?.enrichment?.enabled ? "sky" : "zinc"}>
+          {health?.enrichment?.enabled ? `LLM parser · ${health.enrichment.model}` : "LLM parser off"}
+        </Tag>
+      }>
+        {health?.enrichment && (
+          <div className="mb-2 text-[11px] text-zinc-500 flex flex-wrap gap-x-3">
+            <span>{String(events.length)} events</span>
+            {health.enrichment.enabled ? (
+              <>
+                <span className="text-emerald-400">{health.enrichment.done} parsed</span>
+                {health.enrichment.pending > 0 && <span className="text-sky-400">{health.enrichment.pending} parsing…</span>}
+                {health.enrichment.error > 0 && <span className="text-amber-400">{health.enrichment.error} error</span>}
+              </>
+            ) : (
+              <span className="text-amber-400">no ANTHROPIC_API_KEY — using fallback phrase parser</span>
+            )}
+          </div>
+        )}
         <div className="space-y-1.5 max-h-96 overflow-y-auto pr-1">
           {events.length === 0 && <div className="text-sm text-zinc-500">No events ingested yet.</div>}
-          {[...events].sort((a, b) => new Date(b.ts) - new Date(a.ts)).map((e) => (
-            <div key={e.id} className="text-xs bg-zinc-950 border border-zinc-800 rounded px-2.5 py-2">
-              <div className="flex gap-2 text-zinc-500 font-mono text-[10px]"><span>{fmtT(e.ts)}</span><span className="truncate">{e.group}</span><span className={`ml-auto ${e.parsed ? "text-emerald-400" : "text-amber-400"}`}>{e.parsed ? e.parsed.kind : e.system_action ? e.system_action.toUpperCase() : "UNPARSED"}</span></div>
-              <div className="mt-0.5">{e.text ? (/[؀-ۿ]/.test(e.text) ? <Ur>{e.text}</Ur> : e.text) : <span className="text-zinc-600">[{e.media?.mime || e.system_action || "no text"}]</span>}</div>
-            </div>
-          ))}
+          {[...events].sort((a, b) => new Date(b.ts) - new Date(a.ts)).map((e) => {
+            const enrichOn = health?.enrichment?.enabled;
+            const parsing = enrichOn && e.parseStatus === "pending";
+            const label = parsing ? "PARSING…" : e.parsed ? e.parsed.kind : e.system_action ? e.system_action.toUpperCase() : enrichOn ? "NONE" : "UNPARSED";
+            const labelCls = parsing ? "text-sky-400" : e.parsed ? "text-emerald-400" : "text-zinc-500";
+            return (
+              <div key={e.id} className="text-xs bg-zinc-950 border border-zinc-800 rounded px-2.5 py-2">
+                <div className="flex gap-2 items-center text-zinc-500 font-mono text-[10px]">
+                  <span>{fmtT(e.ts)}</span>
+                  <span className="truncate">{e.group}</span>
+                  {e.parseSource === "ai" && <span className="text-sky-500" title={`parsed by ${e.enrichment?.model || "LLM"}`}>AI</span>}
+                  {e.confidence != null && <span className={e.confidence < REVIEW_THRESHOLD ? "text-amber-400" : "text-zinc-500"}>{Math.round(e.confidence * 100)}%</span>}
+                  <span className={`ml-auto ${labelCls}`}>{label}</span>
+                </div>
+                <div className="mt-0.5">{e.text ? (/[؀-ۿ]/.test(e.text) ? <Ur>{e.text}</Ur> : e.text) : <span className="text-zinc-600">[{e.media?.mime || e.system_action || "no text"}]</span>}</div>
+                {e.summary && <div className="mt-0.5 text-[11px] text-zinc-500 italic">{e.summary}</div>}
+                {e.extracted && e.extracted.length > 0 && (
+                  <div className="mt-1 flex flex-wrap gap-1">
+                    {e.extracted.map((x, i) => (
+                      <span key={i} className="text-[10px] bg-zinc-900 border border-zinc-800 rounded px-1.5 py-0.5">
+                        <span className="text-zinc-500">{x.label}:</span> <span className="text-sky-300">{x.value}</span>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
       </Panel>
     </div>

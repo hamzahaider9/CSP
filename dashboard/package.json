@@ -10,12 +10,14 @@
     "dev:web": "vite",
     "build": "vite build",
     "start": "node --env-file=.env server/index.js",
-    "smoke": "node --env-file=.env scripts/smoke.js"
+    "smoke": "node --env-file=.env scripts/smoke.js",
+    "selftest": "node scripts/enrich-selftest.js"
   },
   "engines": {
     "node": "^20.19.0 || >=22.12.0"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^0.114.0",
     "@fastify/static": "^8.0.4",
     "better-sqlite3": "^12.4.1",
     "fastify": "^5.6.2",

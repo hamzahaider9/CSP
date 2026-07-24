@@ -6,12 +6,16 @@ import Fastify from 'fastify';
 import fstatic from '@fastify/static';
 import { loadConfig } from './config.js';
 import { openDb } from './db.js';
+import { startEnrichment } from './enrich.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cfg = loadConfig();
 const db = openDb(cfg.dbPath);
 
 const app = Fastify({ logger: true, bodyLimit: 4 * 1024 * 1024 });
+
+// The LLM parser. Runs async against stored events; never blocks ingest.
+const enrichment = startEnrichment(db, cfg, app.log);
 
 /* --------------------------- auth (constant time) --------------------------- */
 const secretBuf = Buffer.from(cfg.secret, 'utf8');
@@ -30,11 +34,11 @@ const insertEvent = db.prepare(`
   INSERT OR IGNORE INTO events
     (event_id, source_group, source_group_jid, sender_name, sender_number, ts, ts_epoch,
      message_type, raw_text, caption, quoted_text, system_action, media_json, backfill,
-     bridge_version, received_at, json)
+     bridge_version, received_at, json, parse_status)
   VALUES
     (@event_id, @source_group, @source_group_jid, @sender_name, @sender_number, @ts, @ts_epoch,
      @message_type, @raw_text, @caption, @quoted_text, @system_action, @media_json, @backfill,
-     @bridge_version, @received_at, @json)
+     @bridge_version, @received_at, @json, @parse_status)
 `);
 const setMeta = db.prepare(
   `INSERT INTO meta (key, value) VALUES (?, ?)
@@ -65,6 +69,10 @@ app.post('/api/ingest', async (req, reply) => {
   }
 
   const tsEpoch = Number.isFinite(Date.parse(e.ts)) ? Date.parse(e.ts) : Date.now();
+  // Nothing to parse in a bare system notice (participant add, subject change);
+  // anything with text or an image gets queued for the LLM parser.
+  const hasContent = !!(e.raw_text || e.caption || e.media);
+  const parseStatus = e.message_type === 'system' || !hasContent ? 'skipped' : 'pending';
   const res = insertEvent.run({
     event_id: String(e.event_id),
     source_group: e.source_group ?? null,
@@ -83,9 +91,11 @@ app.post('/api/ingest', async (req, reply) => {
     bridge_version: e.bridge_version ?? null,
     received_at: now,
     json: JSON.stringify(e),
+    parse_status: parseStatus,
   });
 
   setMeta.run('last_event_at', now);
+  if (res.changes && parseStatus === 'pending') enrichment.kick?.();
   return { ok: true, duplicate: res.changes === 0 };
 });
 
@@ -117,7 +127,8 @@ app.get('/api/events', async (req) => {
 
   const rows = db
     .prepare(
-      `SELECT json, received_at FROM events ${where}
+      `SELECT json, received_at, parse_status, parsed_json, parse_confidence,
+              parse_summary, parse_extracted, parse_model FROM events ${where}
        ORDER BY ts_epoch ${desc ? 'DESC' : 'ASC'} LIMIT @lim`,
     )
     .all(params);
@@ -131,6 +142,15 @@ app.get('/api/events', async (req) => {
         ev.media.url = '/media/' + rel.split(path.sep).join('/');
       }
     }
+    // LLM enrichment (the parse) rides alongside the raw event.
+    ev.enrichment = {
+      status: r.parse_status,
+      parsed: r.parsed_json ? JSON.parse(r.parsed_json) : null,
+      confidence: r.parse_confidence,
+      summary: r.parse_summary,
+      extracted: r.parse_extracted ? JSON.parse(r.parse_extracted) : null,
+      model: r.parse_model,
+    };
     return ev;
   });
 
@@ -138,18 +158,38 @@ app.get('/api/events', async (req) => {
 });
 
 /* --------------------------------- health ---------------------------------- */
+const parseStats = db.prepare(
+  `SELECT parse_status AS status, COUNT(*) AS n FROM events GROUP BY parse_status`,
+);
 app.get('/api/health', async () => {
   const lastHb = getMeta.get('last_heartbeat_at')?.value ?? null;
   const lastEv = getMeta.get('last_event_at')?.value ?? null;
   const liveMs = cfg.heartbeatTimeoutMin * 60_000;
   const connected = lastHb ? Date.now() - Date.parse(lastHb) < liveMs : false;
+  const parse = { pending: 0, done: 0, error: 0, skipped: 0 };
+  for (const r of parseStats.all()) if (r.status in parse) parse[r.status] = r.n;
   return {
     ok: true,
     connected,
     last_heartbeat_at: lastHb,
     last_event_at: lastEv,
     event_count: countEvents.get().n,
+    enrichment: { enabled: cfg.enrichEnabled, model: cfg.enrichModel, ...parse },
   };
+});
+
+// Re-run the parser over history (e.g. after editing prompts/schema). Admin
+// action — same Bearer secret as ingest. Resets non-skipped events to pending.
+app.post('/api/reparse', async (req, reply) => {
+  if (!authOk(req)) return reply.code(401).send({ ok: false, error: 'unauthorized' });
+  const res = db
+    .prepare(
+      `UPDATE events SET parse_status='pending', parse_attempts=0, parse_error=NULL
+       WHERE parse_status IN ('done','error')`,
+    )
+    .run();
+  enrichment.kick?.();
+  return { ok: true, requeued: res.changes };
 });
 
 /* ------------------------------ static serving ----------------------------- */

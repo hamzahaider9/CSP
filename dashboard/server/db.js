@@ -44,5 +44,25 @@ export function openDb(dbPath) {
       value TEXT
     );
   `);
+
+  // --- enrichment columns (added by migration so existing DBs upgrade) ---
+  // parse_status: pending -> done | error, or skipped for events with nothing
+  // to parse (system notices). parsed_json is the structured event the UI
+  // derives from; parse_extracted holds sheet/meter key-values from images.
+  const cols = new Set(db.prepare('PRAGMA table_info(events)').all().map((c) => c.name));
+  const addCol = (name, decl) => {
+    if (!cols.has(name)) db.exec(`ALTER TABLE events ADD COLUMN ${name} ${decl}`);
+  };
+  addCol('parse_status', "TEXT NOT NULL DEFAULT 'pending'");
+  addCol('parsed_json', 'TEXT');
+  addCol('parse_confidence', 'REAL');
+  addCol('parse_summary', 'TEXT');
+  addCol('parse_extracted', 'TEXT');
+  addCol('parse_model', 'TEXT');
+  addCol('parse_error', 'TEXT');
+  addCol('parse_attempts', 'INTEGER NOT NULL DEFAULT 0');
+  addCol('enriched_at', 'TEXT');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_events_parse ON events (parse_status)');
+
   return db;
 }

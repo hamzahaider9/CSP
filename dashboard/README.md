@@ -10,9 +10,47 @@ WhatsApp groups → csp-bridge → POST /api/ingest → csp-dashboard (SQLite) �
                                 (Bearer <shared_secret>)
 ```
 
-The bridge does zero parsing. All the phrase-matching, Urdu handling, and
-floor-state derivation happen here — client-side, from the live event stream —
-so the dictionary can change without redeploying the bridge.
+The bridge does zero parsing. **Claude parses every message and image** here,
+on the dashboard side, into a structured operational event — the floor-state
+derivation runs off that. A built-in phrase dictionary is kept only as an
+offline fallback for when the LLM isn't configured.
+
+### The LLM parser (enrichment)
+
+Real WhatsApp messages are messy — mixed Urdu / Roman-Urdu / English, typos,
+and photographed sheets a substring matcher can't touch. So the parser is an
+LLM, wired as an **async enrichment step that runs after durable ingest**:
+
+```
+POST /api/ingest → store raw event (source of truth) → 200      ← never blocks
+                              │
+                              ▼  (async worker, every 5s + on ingest)
+                        Claude (structured output)
+                   text → operational event + confidence
+                   image → same + extracted sheet key/values
+                              │
+                              ▼
+                     parsed written back to the event row
+```
+
+Because enrichment happens *after* the event is durably stored, an API outage
+or rate-limit never risks losing a message — the raw event is safe and simply
+re-parses later. It's also **re-runnable**: edit the prompt/schema and
+`POST /api/reparse` (Bearer-authed) re-reads history — nothing is re-collected.
+
+- **Text** is classified into the operational schema (`POWER`/`GEN`/`MACHINE`/
+  `LABOR`/…) with a **confidence** score. Low-confidence parses surface in the
+  **Alerts** review queue.
+- **Images** (machine photos, and photographed meter/accounts/lab sheets) are
+  read with Claude vision — operational signal plus any readable key/values
+  extracted into structured pairs, shown in the Ingest log.
+- **Model:** `claude-opus-4-8` by default. Set `ENRICH_MODEL=claude-haiku-4-5`
+  to cut cost on the high-volume text path; images stay on Opus.
+- **No key?** The parser is disabled and the UI falls back to the built-in
+  phrase dictionary, so the dashboard still runs (and the smoke test still
+  lights up the Floor). The Ingest tab shows the parser's live status.
+
+Verify the worker offline (mock Claude client, no key needed): `npm run selftest`.
 
 ## Quick start (local, no WhatsApp needed)
 
@@ -58,8 +96,9 @@ same VPS and share the media disk, set `MEDIA_DIR` in `.env` to the bridge's
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
 | `POST` | `/api/ingest` | `Bearer <secret>` | The bridge's pipe. Idempotent on `event_id`. Heartbeats update liveness only. |
-| `GET`  | `/api/events` | none¹ | UI read side. `?since=<ISO\|epoch>&group=<name>&limit=<n>&order=asc\|desc` |
-| `GET`  | `/api/health` | none¹ | `{connected, last_heartbeat_at, last_event_at, event_count}` |
+| `GET`  | `/api/events` | none¹ | UI read side. `?since=<ISO\|epoch>&group=<name>&limit=<n>&order=asc\|desc`. Each event carries an `enrichment` object (the LLM parse). |
+| `GET`  | `/api/health` | none¹ | `{connected, last_heartbeat_at, last_event_at, event_count, enrichment}` |
+| `POST` | `/api/reparse` | `Bearer <secret>` | Re-queue all parsed events for the LLM parser (after prompt/schema changes). |
 | `GET`  | `/media/*` | none¹ | Serves files from `MEDIA_DIR` (path-traversal guarded) |
 
 ¹ The whole service is meant to live behind Tailscale / a private network, same
@@ -71,13 +110,15 @@ behind your network boundary, not the public internet.
 The bridge only supplies the WhatsApp message stream, so only the parts driven
 by it are live:
 
-- **Live** (from `/api/events`): Floor power / generator / machine state /
-  labor counts, the 24h power strip, the message feed, stone-intake photos,
-  Alerts, and the Ingest tab's event log + bridge-liveness indicator.
+- **Live** (from `/api/events`, LLM-parsed): Floor power / generator / machine
+  state / labor counts, the 24h power strip, the message feed, stone-intake
+  photos, Alerts (incl. the low-confidence review queue), and the Ingest tab's
+  event log + parser/bridge status.
 - **Manual / placeholder** (labeled in the UI): Dispatch, Reports, Accounts,
-  and the stock/diesel tiles. These come from sheets and the floor office, not
-  WhatsApp — wire each to its own source (manual entry form, sheet import, or
-  OCR of the report images) when you're ready. The data shown is sample data.
+  and the stock/diesel tiles. These come from sheets and the floor office. The
+  LLM parser already *extracts* key/values from photographed sheets (shown in
+  the Ingest log) — feeding those extractions into these tabs (meter readings,
+  cash figures, stock) is the natural next step. The data shown is sample data.
 
 Settings (product rates, diesel rate, filter threshold, phrase dictionary) are
 saved in the browser (`localStorage`). A server-side shared dictionary is the
